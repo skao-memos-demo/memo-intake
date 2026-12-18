@@ -1,0 +1,237 @@
+# Keeps each submission request in memo-intake in step with its memo repository:
+# - When an editor adds the "rejected" label, the request is closed and its card
+#   on the review board is moved.
+# - When the author opens a new pull request in the memo repository (for example
+#   for a new version), the closed request is reopened and its card moves to
+#   "Under review". This is checked every 15 minutes, and can also be run by hand
+#   from the Actions tab ("Run workflow").
+# It acts through the memo automation app (secrets MEMO_APP_ID and MEMO_APP_PRIVATE_KEY).
+name: Update request status
+
+on:
+  # 1. An editor adds a label to a request (only "rejected" is handled here)
+  issues:
+    types: [labeled]
+  # 2. Every 15 minutes (UTC), to look for new pull requests in the memo repositories.
+  #    GitHub pauses scheduled workflows after 60 days without activity in the
+  #    repository; if that happens, re-enable this workflow from the Actions tab.
+  schedule:
+    - cron: "*/15 * * * *"
+  # 3. By hand, from the Actions tab ("Run workflow")
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never run two updates at the same time
+concurrency:
+  group: request-status
+  cancel-in-progress: false
+
+env:
+  PROJECT_NUMBER: 1 # number at the end of the review board URL
+
+jobs:
+  # Closes a request when an editor adds the "rejected" label
+  reject:
+    # Only editors (Triage or higher) can add labels
+    if: github.event_name == 'issues' && github.event.label.name == 'rejected'
+    runs-on: ubuntu-latest
+    steps:
+      # Short-lived token (valid for one hour) with the permissions of the memo automation app
+      - name: Get a token for the memo automation app
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.MEMO_APP_ID }}
+          private-key: ${{ secrets.MEMO_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Close the request and update the review board
+        uses: actions/github-script@v8
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const org = context.repo.owner;
+            const intake = context.repo.repo;
+            const issue = context.payload.issue;
+            const labels = issue.labels.map((l) => (typeof l === 'string' ? l : l.name));
+            const wasPublished = labels.includes('published');
+
+            // Moves the request's card to the given column of the review board.
+            // A problem with the board is reported as a warning and does not stop the workflow.
+            async function moveCard(contentId, issueNumber, columnName) {
+              try {
+                const { organization } = await github.graphql(`
+                  query($org: String!, $number: Int!) {
+                    organization(login: $org) {
+                      projectV2(number: $number) {
+                        id
+                        field(name: "Status") {
+                          ... on ProjectV2SingleSelectField { id options { id name } }
+                        }
+                      }
+                    }
+                  }`, { org, number: Number(process.env.PROJECT_NUMBER) });
+                const project = organization.projectV2;
+                const option = project.field.options.find((o) => o.name === columnName);
+                if (!option) throw new Error(`No "${columnName}" column found on the board.`);
+                const { repository } = await github.graphql(`
+                  query($owner: String!, $repo: String!, $number: Int!) {
+                    repository(owner: $owner, name: $repo) {
+                      issue(number: $number) {
+                        projectItems(first: 20) { nodes { id project { id } } }
+                      }
+                    }
+                  }`, { owner: org, repo: intake, number: issueNumber });
+                let item = repository.issue.projectItems.nodes.find((n) => n.project.id === project.id);
+                if (!item) {
+                  const added = await github.graphql(`
+                    mutation($project: ID!, $content: ID!) {
+                      addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } }
+                    }`, { project: project.id, content: contentId });
+                  item = added.addProjectV2ItemById.item;
+                }
+                await github.graphql(`
+                  mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) {
+                    updateProjectV2ItemFieldValue(input: {
+                      projectId: $project, itemId: $item, fieldId: $field,
+                      value: { singleSelectOptionId: $option }
+                    }) { projectV2Item { id } }
+                  }`, { project: project.id, item: item.id, field: project.field.id, option: option.id });
+                core.info(`Review board updated for request #${issueNumber}: ${columnName}`);
+              } catch (error) {
+                core.warning(`Could not update the review board for request #${issueNumber}: ${error.message}`);
+              }
+            }
+
+            // For a memo that is already published, only the proposed new version is rejected
+            const body = wasPublished
+              ? 'The proposed new version of this memo was not accepted. The versions already published remain available.'
+              : 'This submission was not accepted for publication. Thank you for your interest in the SKAO Memo Series (demo).';
+            await github.rest.issues.createComment({ owner: org, repo: intake, issue_number: issue.number, body });
+            try {
+              await github.rest.issues.removeLabel({ owner: org, repo: intake, issue_number: issue.number, name: 'accepted' });
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+            await github.rest.issues.update({
+              owner: org, repo: intake, issue_number: issue.number,
+              state: 'closed', state_reason: wasPublished ? 'completed' : 'not_planned',
+            });
+            await moveCard(issue.node_id, issue.number, wasPublished ? 'Published' : 'Rejected');
+
+  # Reopens closed requests whose memo repository has a new pull request
+  reopen:
+    # Runs on the schedule or by hand, never when a label is added
+    if: github.event_name != 'issues'
+    runs-on: ubuntu-latest
+    steps:
+      # Short-lived token (valid for one hour) with the permissions of the memo automation app
+      - name: Get a token for the memo automation app
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.MEMO_APP_ID }}
+          private-key: ${{ secrets.MEMO_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Reopen requests whose memo repository has a new pull request
+        uses: actions/github-script@v8
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const org = context.repo.owner;
+            const intake = context.repo.repo;
+
+            // Moves the request's card to the given column of the review board.
+            // A problem with the board is reported as a warning and does not stop the workflow.
+            async function moveCard(contentId, issueNumber, columnName) {
+              try {
+                const { organization } = await github.graphql(`
+                  query($org: String!, $number: Int!) {
+                    organization(login: $org) {
+                      projectV2(number: $number) {
+                        id
+                        field(name: "Status") {
+                          ... on ProjectV2SingleSelectField { id options { id name } }
+                        }
+                      }
+                    }
+                  }`, { org, number: Number(process.env.PROJECT_NUMBER) });
+                const project = organization.projectV2;
+                const option = project.field.options.find((o) => o.name === columnName);
+                if (!option) throw new Error(`No "${columnName}" column found on the board.`);
+                const { repository } = await github.graphql(`
+                  query($owner: String!, $repo: String!, $number: Int!) {
+                    repository(owner: $owner, name: $repo) {
+                      issue(number: $number) {
+                        projectItems(first: 20) { nodes { id project { id } } }
+                      }
+                    }
+                  }`, { owner: org, repo: intake, number: issueNumber });
+                let item = repository.issue.projectItems.nodes.find((n) => n.project.id === project.id);
+                if (!item) {
+                  const added = await github.graphql(`
+                    mutation($project: ID!, $content: ID!) {
+                      addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } }
+                    }`, { project: project.id, content: contentId });
+                  item = added.addProjectV2ItemById.item;
+                }
+                await github.graphql(`
+                  mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) {
+                    updateProjectV2ItemFieldValue(input: {
+                      projectId: $project, itemId: $item, fieldId: $field,
+                      value: { singleSelectOptionId: $option }
+                    }) { projectV2Item { id } }
+                  }`, { project: project.id, item: item.id, field: project.field.id, option: option.id });
+                core.info(`Review board updated for request #${issueNumber}: ${columnName}`);
+              } catch (error) {
+                core.warning(`Could not update the review board for request #${issueNumber}: ${error.message}`);
+              }
+            }
+
+            // This log is public, so it only shows request numbers, never pull request titles
+            const repos = await github.paginate(github.rest.repos.listForOrg, { org, type: 'all', per_page: 100 });
+            let reopened = 0;
+            for (const memoRepo of repos) {
+              const match = memoRepo.name.match(/^submission-(\d+)$/);
+              if (!match || memoRepo.archived) continue;
+              const number = Number(match[1]);
+
+              let issue;
+              try {
+                ({ data: issue } = await github.rest.issues.get({ owner: org, repo: intake, issue_number: number }));
+              } catch (error) {
+                if (error.status === 404) continue;
+                throw error;
+              }
+              if (issue.pull_request || issue.state !== 'closed') continue;
+              const labels = issue.labels.map((l) => (typeof l === 'string' ? l : l.name));
+              // A submission that was rejected without ever being published stays closed
+              if (labels.includes('rejected') && !labels.includes('published')) continue;
+
+              // Only pull requests opened after the request was closed count as new
+              const pulls = await github.paginate(github.rest.pulls.list, {
+                owner: org, repo: memoRepo.name, state: 'open', per_page: 100,
+              });
+              const closedAt = new Date(issue.closed_at);
+              if (!pulls.some((p) => new Date(p.created_at) > closedAt)) continue;
+
+              await github.rest.issues.update({ owner: org, repo: intake, issue_number: number, state: 'open' });
+              if (labels.includes('rejected')) {
+                try {
+                  await github.rest.issues.removeLabel({ owner: org, repo: intake, issue_number: number, name: 'rejected' });
+                } catch (error) {
+                  if (error.status !== 404) throw error;
+                }
+              }
+              await github.rest.issues.createComment({
+                owner: org, repo: intake, issue_number: number,
+                body: 'A new pull request has been opened in the memo repository, so this request has been reopened for review.',
+              });
+              await moveCard(issue.node_id, number, 'Under review');
+              core.info(`Reopened request #${number}`);
+              reopened += 1;
+            }
+            core.info(`Checked ${repos.length} repositories; reopened ${reopened} request(s).`);
