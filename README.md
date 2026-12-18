@@ -26,7 +26,15 @@ All editorial actions are done with labels on the submission request:
    pull request. Merge it, then add `accepted` again. The new version is
    published as e.g. SV-2026-001.v2; if `version` has not been increased,
    nothing is published.
-4. **Reject:** add `rejected` and close the request.
+4. **Reject:** add `rejected`. The request is closed and its card moves to
+   *Rejected*. If the memo was already published, only the proposed new
+   version is rejected: the published versions remain available. Close the
+   author's pull request in the memo repository without merging it.
+
+When the author opens a new pull request in the memo repository (for
+example for a new version), the request is reopened automatically within
+about 15 minutes and its card moves to *Under review*. It is closed again
+when the memo is published or rejected.
 
 If a publication fails, the request receives a comment with a link to the
 log and `accepted` is removed. Fix the problem and add `accepted` again.
